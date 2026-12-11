@@ -1,7 +1,7 @@
 {
   "name": "push-server",
   "version": "1.0.0",
-  "description": "Web Push Notification Server for Render",
+  "description": "Web Push Notification & SMS Verification Server for Render",
   "main": "index.js",
   "scripts": {
     "start": "node index.js"
@@ -9,6 +9,7 @@
   "dependencies": {
     "cors": "^2.8.5",
     "express": "^4.18.2",
+    "firebase-admin": "^12.7.0",
     "web-push": "^3.6.7"
   }
 }

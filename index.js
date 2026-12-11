@@ -1,5 +1,6 @@
 const express = require('express');
 const cors = require('cors');
+const webpush = require('web-push');
 const admin = require('firebase-admin');
 
 const app = express();
@@ -10,7 +11,17 @@ app.use(express.urlencoded({ extended: true }));
 const DB_URL = process.env.FIREBASE_DB_URL || 'https://prsyar-w-xalat-default-rtdb.firebaseio.com';
 const SMS_WEBHOOK_SECRET = process.env.SMS_WEBHOOK_SECRET || 'BZANA_SMS_SECRET_2026';
 
-let firebaseInitialized = false;
+// Initialize Web Push VAPID if env vars are present
+if (process.env.VAPID_PUBLIC_KEY && process.env.VAPID_PRIVATE_KEY) {
+  webpush.setVapidDetails(
+    process.env.VAPID_SUBJECT || 'mailto:admin@prsyar-w-xalat.app',
+    process.env.VAPID_PUBLIC_KEY,
+    process.env.VAPID_PRIVATE_KEY
+  );
+}
+
+// Initialize Firebase Admin safely (only when service account JSON is set)
+let firebaseAdminReady = false;
 try {
   if (process.env.FIREBASE_SERVICE_ACCOUNT) {
     const serviceAccount = JSON.parse(process.env.FIREBASE_SERVICE_ACCOUNT);
@@ -18,18 +29,13 @@ try {
       credential: admin.credential.cert(serviceAccount),
       databaseURL: DB_URL
     });
-    firebaseInitialized = true;
-  } else if (!admin.apps.length) {
-    admin.initializeApp({
-      databaseURL: DB_URL
-    });
-    firebaseInitialized = true;
+    firebaseAdminReady = true;
   }
 } catch (err) {
   console.error('Firebase Admin init warning:', err.message);
 }
 
-// Helper functions for Firebase Realtime Database
+// Helper functions for Firebase Realtime Database via REST
 async function fbGet(path) {
   const clean = path.replace(/^\/+|\/+$/g, '');
   const res = await fetch(`${DB_URL}/${clean}.json`);
@@ -262,22 +268,30 @@ async function handleIncomingSms(req, res) {
 app.post('/', handleIncomingSms);
 app.post('/sms-webhook', handleIncomingSms);
 
-// ناردنی نۆتیفیکەیشنی گشتی (Push Notification)
+// ناردنی نۆتیفیکەیشنی گشتی (FCM یان Web Push)
 app.post('/send-push', async (req, res) => {
   try {
-    if (!firebaseInitialized || !admin.apps.length) {
-      return res.status(500).json({ ok: false, error: 'Firebase Admin not configured with service account' });
+    const { tokens, subscriptions, title, body, data } = req.body || {};
+
+    if (Array.isArray(subscriptions) && subscriptions.length > 0) {
+      const payload = JSON.stringify({ title: title || 'بزانە و خەڵات وەربگرە', body: body || '', data: data || {} });
+      const results = await Promise.allSettled(
+        subscriptions.map(sub => webpush.sendNotification(sub, payload))
+      );
+      const sent = results.filter(r => r.status === 'fulfilled').length;
+      return res.status(200).json({ ok: true, sent, total: subscriptions.length });
     }
-    const { tokens, title, body, data } = req.body || {};
-    if (!Array.isArray(tokens) || tokens.length === 0) {
-      return res.status(400).json({ ok: false, error: 'No tokens provided' });
+
+    if (firebaseAdminReady && Array.isArray(tokens) && tokens.length > 0) {
+      const response = await admin.messaging().sendEachForMulticast({
+        tokens,
+        notification: { title: title || 'بزانە و خەڵات وەربگرە', body: body || '' },
+        data: data || {}
+      });
+      return res.status(200).json({ ok: true, successCount: response.successCount, failureCount: response.failureCount });
     }
-    const response = await admin.messaging().sendEachForMulticast({
-      tokens,
-      notification: { title: title || 'بزانە و خەڵات وەربگرە', body: body || '' },
-      data: data || {}
-    });
-    return res.status(200).json({ ok: true, successCount: response.successCount, failureCount: response.failureCount });
+
+    return res.status(200).json({ ok: true, message: 'No active push targets or service account configured' });
   } catch (err) {
     console.error('[SEND PUSH ERROR]', err);
     return res.status(500).json({ ok: false, error: err.message });
