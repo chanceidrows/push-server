@@ -11,16 +11,18 @@ app.use(express.urlencoded({ extended: true }));
 const DB_URL = process.env.FIREBASE_DB_URL || 'https://prsyar-w-xalat-default-rtdb.firebaseio.com';
 const SMS_WEBHOOK_SECRET = process.env.SMS_WEBHOOK_SECRET || 'BZANA_SMS_SECRET_2026';
 
-// Initialize Web Push VAPID if env vars are present
+const WHATSAPP_TOKEN = process.env.WHATSAPP_TOKEN || '';
+const WHATSAPP_PHONE_NUMBER_ID = process.env.WHATSAPP_PHONE_NUMBER_ID || '';
+const WHATSAPP_VERIFY_TOKEN = process.env.WHATSAPP_VERIFY_TOKEN || 'XALAT@app2027';
+
 if (process.env.VAPID_PUBLIC_KEY && process.env.VAPID_PRIVATE_KEY) {
   webpush.setVapidDetails(
-    process.env.VAPID_SUBJECT || 'mailto:admin@prsyar-w-xalat.app',
+    process.env.VAPID_SUBJECT || 'mailto:admin@xalat.app',
     process.env.VAPID_PUBLIC_KEY,
     process.env.VAPID_PRIVATE_KEY
   );
 }
 
-// Initialize Firebase Admin safely (only when service account JSON is set)
 let firebaseAdminReady = false;
 try {
   if (process.env.FIREBASE_SERVICE_ACCOUNT) {
@@ -35,7 +37,6 @@ try {
   console.error('Firebase Admin init warning:', err.message);
 }
 
-// Helper functions for Firebase Realtime Database via REST
 async function fbGet(path) {
   const clean = path.replace(/^\/+|\/+$/g, '');
   const res = await fetch(`${DB_URL}/${clean}.json`);
@@ -67,7 +68,6 @@ async function fbSet(path, data) {
 
 const MAX_HEARTS = 10;
 
-// گۆڕینی ژمارە کوردی و عەرەبییەکان بۆ ئینگلیزی
 function normalizeDigits(str = '') {
   const map = {
     '٠': '0', '١': '1', '٢': '2', '٣': '3', '٤': '4',
@@ -78,14 +78,12 @@ function normalizeDigits(str = '') {
   return String(str).replace(/[٠-٩۰-۹]/g, d => map[d] || d);
 }
 
-// ڕێکخستنی ژمارەی مۆبایلی عێراقی بۆ ١٠ ژمارەی کۆتایی
 function normalizePhone(phone = '') {
   const digits = normalizeDigits(phone).replace(/\D/g, '');
   if (digits.length >= 10) return digits.slice(-10);
   return digits;
 }
 
-// شیکردنەوەی نامەی SMSی ئاسیاسێڵ و کۆڕەک بۆ دۆزینەوەی بڕی باڵانس و ژمارەی نێرەر
 function parseCarrierSms(rawText = '', sender = '') {
   const text = normalizeDigits(rawText);
   const lower = text.toLowerCase();
@@ -98,12 +96,11 @@ function parseCarrierSms(rawText = '', sender = '') {
     carrier = 'korek';
   }
 
-  // دۆزینەوەی بڕی باڵانسی گواستراوە (1000, 2500, 4000, 7500 دینار)
   let amount = 0;
   const amountPatterns = [
     /(?:amount|received|transferred|credit|بڕی|مبلغ|تم استلام|تم تحويل|وەرگرتنی|نێردراو)\s*[:\-]?\s*([\d,\.]+)/i,
     /([\d,]{4,7})\s*(?:iqd|dinar|دینار|دينار)/i,
-    /\b(1000|1,000|2500|2,500|4000|4,000|7500|7,500)\b/
+    /\b(1000|1,000|2500|2,500|3000|3,000|4000|4,000|4500|4,500|7500|7,500|8000|8,000)\b/
   ];
 
   for (const pattern of amountPatterns) {
@@ -117,14 +114,12 @@ function parseCarrierSms(rawText = '', sender = '') {
     }
   }
 
-  // دۆزینەوەی ژمارەی نێرەری باڵانس (077..., 075..., 96477..., 96475...)
   let senderPhone = '';
   const phoneMatch = text.match(/(?:\+?964|0)?(7[578]\d{8})/);
   if (phoneMatch && phoneMatch[1]) {
     senderPhone = phoneMatch[1];
   }
 
-  // دۆزینەوەی ژمارەی پرۆسە / کۆد ئەگەر هەبوو
   let txId = '';
   const txMatch = text.match(/(?:id|ref|transaction|trans|کۆد|ژمارەی پرۆسە|رقم العملية)\s*[:\-#]?\s*([A-Za-z0-9\-]{5,30})/i);
   if (txMatch && txMatch[1]) {
@@ -134,16 +129,55 @@ function parseCarrierSms(rawText = '', sender = '') {
   return { carrier, amount, senderPhone, txId, normalizedText: text };
 }
 
-// پشکنینی کارکردنی سێرڤەر
+async function findUserKeyAndRecord(userIdOrPhone) {
+  const usersObj = (await fbGet('users')) || {};
+  if (!userIdOrPhone) return null;
+
+  if (usersObj[userIdOrPhone]) {
+    return { key: userIdOrPhone, user: usersObj[userIdOrPhone] };
+  }
+
+  const targetLower = String(userIdOrPhone).toLowerCase();
+  for (const [k, u] of Object.entries(usersObj)) {
+    if (u && u.id && String(u.id).toLowerCase() === targetLower) {
+      return { key: k, user: u };
+    }
+  }
+  return null;
+}
+
 app.get('/', (req, res) => {
   res.status(200).json({
     status: 'OK',
-    service: 'Bzana u Xalat SMS & Push Server',
+    service: 'Xalat SMS & Push Server',
     timestamp: new Date().toISOString()
   });
 });
 
-// وەرگرتن و خوێندنەوەی نامەکانی SMS Forwarder
+// WhatsApp Cloud API Webhook Verification (GET)
+app.get('/whatsapp-webhooks', (req, res) => {
+  const mode = req.query['hub.mode'];
+  const token = req.query['hub.verify_token'];
+  const challenge = req.query['hub.challenge'];
+
+  if (mode === 'subscribe' && token === WHATSAPP_VERIFY_TOKEN) {
+    console.log('WhatsApp webhook verified successfully');
+    return res.status(200).send(challenge);
+  }
+  return res.sendStatus(403);
+});
+
+// WhatsApp Cloud API Incoming Events (POST)
+app.post('/whatsapp-webhooks', async (req, res) => {
+  try {
+    console.log('Incoming WhatsApp webhook event:', JSON.stringify(req.body));
+    return res.status(200).send('EVENT_RECEIVED');
+  } catch (err) {
+    console.error('[WHATSAPP WEBHOOK ERROR]', err);
+    return res.sendStatus(500);
+  }
+});
+
 async function handleIncomingSms(req, res) {
   try {
     const providedSecret = req.headers['x-sms-secret'] || req.query.secret || req.body?.secret;
@@ -156,9 +190,6 @@ async function handleIncomingSms(req, res) {
     const from = body.from || body.sender || body.address || '';
     const time = body.time || body.timestamp || new Date().toISOString();
 
-    console.log('[SMS RECEIVED]', { from, time, msg });
-
-    // ئەگەر نامەی تاقیکردنەوە (Test send) بوو، راستەوخۆ وەڵامی سەرکەوتوو بدەرەوە
     if (!msg || String(msg).trim().length < 4 || String(msg).includes('{msg}')) {
       return res.status(200).json({ ok: true, test: true, message: 'SMS Webhook connected successfully' });
     }
@@ -166,7 +197,6 @@ async function handleIncomingSms(req, res) {
     const parsed = parseCarrierSms(msg, from);
     const smsLogId = `sms_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
 
-    // تۆمارکردنی هەموو نامەیەک لە Firebase بۆ چاودێری ئەدمین
     await fbSet(`sms_logs/${smsLogId}`, {
       id: smsLogId,
       from,
@@ -177,37 +207,51 @@ async function handleIncomingSms(req, res) {
       createdAt: Date.now()
     });
 
-    // گەڕان بەدوای داواکاری کڕینی دڵ کە چاوەڕێی باڵانسە
-    const requests = (await fbGet('heart_requests')) || {};
-    const pendingList = Object.values(requests).filter(
-      r => r && r.status === 'pending' && r.paymentCategory === 'mobile_balance'
-    );
+    const [snakeReqs, camelReqs] = await Promise.all([
+      fbGet('heart_requests'),
+      fbGet('heartRequests')
+    ]);
+
+    const combined = [];
+    for (const [id, r] of Object.entries(snakeReqs || {})) {
+      if (r) combined.push({ ...r, id: r.id || id, _collection: 'heart_requests' });
+    }
+    for (const [id, r] of Object.entries(camelReqs || {})) {
+      if (r) combined.push({ ...r, id: r.id || id, _collection: 'heartRequests' });
+    }
+
+    const pendingList = combined.filter(r => {
+      const isPending = r.status === 'pending' || r.status === 'چاوەڕوانە';
+      const isMobile = !r.paymentCategory || r.paymentCategory === 'mobile_balance';
+      return isPending && isMobile;
+    });
 
     let matchedRequest = null;
 
     if (parsed.amount > 0) {
-      // ١. پشکنین بە بڕی پارە + ژمارەی مۆبایلی نێرەر
       if (parsed.senderPhone) {
         matchedRequest = pendingList.find(r => {
-          const reqPhone = normalizePhone(r.senderPhone || r.phone || '');
-          return Number(r.price) === parsed.amount && reqPhone && reqPhone === parsed.senderPhone;
+          const reqPhone = normalizePhone(r.senderPhone || r.senderUserPhone || r.phone || '');
+          const reqAmount = Number(r.price || r.amount || 0);
+          return reqAmount === parsed.amount && reqPhone && reqPhone === parsed.senderPhone;
         });
       }
 
-      // ٢. پشکنینی یەدەگ: ئەگەر ژمارە لە ناو SMS نەبوو، تەنیا یەک داواکاری لە ٣٠ خولەکی ڕابردوودا هەبێت بە هەمان بڕ
       if (!matchedRequest) {
         const thirtyMinsAgo = Date.now() - 30 * 60 * 1000;
         const candidates = pendingList
           .filter(r => {
-            const sameAmount = Number(r.price) === parsed.amount;
-            const recent = Number(r.createdAt || 0) >= thirtyMinsAgo;
+            const reqAmount = Number(r.price || r.amount || 0);
+            const ts = Number(r.createdAt || r.timestamp || 0);
+            const sameAmount = reqAmount === parsed.amount;
+            const recent = ts >= thirtyMinsAgo;
             const sameCarrier =
               parsed.carrier === 'unknown' ||
               !r.carrier ||
               String(r.carrier).toLowerCase() === parsed.carrier;
             return sameAmount && recent && sameCarrier;
           })
-          .sort((a, b) => (a.createdAt || 0) - (b.createdAt || 0));
+          .sort((a, b) => (a.createdAt || a.timestamp || 0) - (b.createdAt || b.timestamp || 0));
 
         if (candidates.length === 1) {
           matchedRequest = candidates[0];
@@ -216,19 +260,21 @@ async function handleIncomingSms(req, res) {
     }
 
     if (matchedRequest) {
-      const user = await fbGet(`users/${matchedRequest.userId}`);
-      if (user) {
-        const currentHearts = Number(user.hearts || 0);
+      const lookupId = matchedRequest.targetUserPhone || matchedRequest.targetUserId || matchedRequest.userId;
+      const found = await findUserKeyAndRecord(lookupId);
+      if (found) {
+        const currentHearts = Number(found.user.hearts || 0);
         const addHearts = Number(matchedRequest.hearts || 0);
         const newHearts = Math.min(MAX_HEARTS, currentHearts + addHearts);
 
-        await fbPatch(`users/${matchedRequest.userId}`, {
+        await fbPatch(`users/${found.key}`, {
           hearts: newHearts,
           updatedAt: Date.now()
         });
 
-        await fbPatch(`heart_requests/${matchedRequest.id}`, {
-          status: 'approved',
+        const approvedStatus = matchedRequest._collection === 'heartRequests' ? 'پەسەندکرا' : 'approved';
+        await fbPatch(`${matchedRequest._collection}/${matchedRequest.id}`, {
+          status: approvedStatus,
           autoVerifiedBySms: true,
           smsLogId,
           approvedAt: Date.now(),
@@ -238,15 +284,24 @@ async function handleIncomingSms(req, res) {
         await fbPatch(`sms_logs/${smsLogId}`, {
           matched: true,
           matchedRequestId: matchedRequest.id,
-          matchedUserId: matchedRequest.userId
+          matchedUserId: found.user.id || found.key
         });
 
-        console.log('[AUTO-APPROVED]', matchedRequest.id, 'User:', matchedRequest.userId);
+        const logId = `log_${Date.now()}_${Math.floor(Math.random() * 1000)}`;
+        await fbSet(`logs/${logId}`, {
+          id: logId,
+          type: 'heart_approve',
+          message: `${addHearts} دڵی سوور بە خۆکار لە ڕێگەی SMS زیادکرا بۆ ${found.user.name || found.key}`,
+          userId: found.user.id || found.key,
+          userName: found.user.name || '-',
+          timestamp: Date.now()
+        });
+
         return res.status(200).json({
           ok: true,
           matched: true,
           requestId: matchedRequest.id,
-          userId: matchedRequest.userId,
+          userId: found.user.id || found.key,
           newHearts
         });
       }
@@ -264,17 +319,15 @@ async function handleIncomingSms(req, res) {
   }
 }
 
-// هەردوو ڕێگەکە کراوەن بۆ ئەوەی هیچ هەڵەیەکی Cannot POST ڕوونەدات
 app.post('/', handleIncomingSms);
 app.post('/sms-webhook', handleIncomingSms);
 
-// ناردنی نۆتیفیکەیشنی گشتی (FCM یان Web Push)
 app.post('/send-push', async (req, res) => {
   try {
     const { tokens, subscriptions, title, body, data } = req.body || {};
 
     if (Array.isArray(subscriptions) && subscriptions.length > 0) {
-      const payload = JSON.stringify({ title: title || 'بزانە و خەڵات وەربگرە', body: body || '', data: data || {} });
+      const payload = JSON.stringify({ title: title || 'خەڵات', body: body || '', data: data || {} });
       const results = await Promise.allSettled(
         subscriptions.map(sub => webpush.sendNotification(sub, payload))
       );
@@ -285,7 +338,7 @@ app.post('/send-push', async (req, res) => {
     if (firebaseAdminReady && Array.isArray(tokens) && tokens.length > 0) {
       const response = await admin.messaging().sendEachForMulticast({
         tokens,
-        notification: { title: title || 'بزانە و خەڵات وەربگرە', body: body || '' },
+        notification: { title: title || 'خەڵات', body: body || '' },
         data: data || {}
       });
       return res.status(200).json({ ok: true, successCount: response.successCount, failureCount: response.failureCount });
