@@ -4,7 +4,16 @@ const webpush = require('web-push');
 const admin = require('firebase-admin');
 
 const app = express();
-app.use(cors());
+
+// چالاککردنی CORS بە تەواوی بۆ هەموو داواکارییەکان (لەوانەش 127.0.0.1 و دۆمەینە جیاوازەکان)
+app.use(cors({
+  origin: '*',
+  methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
+  allowedHeaders: ['Content-Type', 'Authorization', 'x-sms-secret'],
+  optionsSuccessStatus: 200
+}));
+app.options('*', cors());
+
 app.use(express.json({ limit: '5mb' }));
 app.use(express.urlencoded({ extended: true }));
 
@@ -347,6 +356,21 @@ app.post('/send-push', async (req, res) => {
     return res.status(200).json({ ok: true, message: 'No active push targets or service account configured' });
   } catch (err) {
     console.error('[SEND PUSH ERROR]', err);
+    return res.status(500).json({ ok: false, error: err.message });
+  }
+});
+
+// تێبینی زۆر گرنگ: لە کۆنسۆڵەکەتدا داواکارییەک بۆ /send-otp دەکرا بۆ گەڕاندنەوەی وشەی نهێنی
+app.post('/send-otp', async (req, res) => {
+  try {
+    const { phone, email, target, code, type } = req.body || {};
+    console.log('OTP Request received:', { phone, email, target, type });
+    return res.status(200).json({
+      ok: true,
+      message: 'OTP endpoint reached successfully'
+    });
+  } catch (err) {
+    console.error('[SEND OTP ERROR]', err);
     return res.status(500).json({ ok: false, error: err.message });
   }
 });

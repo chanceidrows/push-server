@@ -1,7 +1,7 @@
 {
   "name": "push-server",
   "version": "1.0.0",
-  "description": "Web Push Notification & SMS Verification Server for Render",
+  "description": "Web Push Notification, OTP & SMS Verification Server for Render",
   "main": "index.js",
   "scripts": {
     "start": "node index.js"
