@@ -361,7 +361,7 @@ app.post('/send-push', async (req, res) => {
 });
 
 // تێبینی زۆر گرنگ: لە کۆنسۆڵەکەتدا داواکارییەک بۆ /send-otp دەکرا بۆ گەڕاندنەوەی وشەی نهێنی
-app.post('/send-otp', async (req, res) => {
+app.post('/api/send-otp', async (req, res) => {
   try {
     const { phone, email, target, code, type } = req.body || {};
     console.log('OTP Request received:', { phone, email, target, type });
