@@ -5,7 +5,7 @@ const admin = require('firebase-admin');
 
 const app = express();
 
-// چالاککردنی CORS بە تەواوی بۆ هەموو داواکارییەکان (لەوانەش 127.0.0.1 و دۆمەینە جیاوازەکان)
+// چالاککردنی CORS بە تەواوی بۆ هەموو داواکارییەکان
 app.use(cors({
   origin: '*',
   methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
@@ -20,9 +20,11 @@ app.use(express.urlencoded({ extended: true }));
 const DB_URL = process.env.FIREBASE_DB_URL || 'https://prsyar-w-xalat-default-rtdb.firebaseio.com';
 const SMS_WEBHOOK_SECRET = process.env.SMS_WEBHOOK_SECRET || 'BZANA_SMS_SECRET_2026';
 
-const WHATSAPP_TOKEN = process.env.WHATSAPP_TOKEN || '';
-const WHATSAPP_PHONE_NUMBER_ID = process.env.WHATSAPP_PHONE_NUMBER_ID || '';
-const WHATSAPP_VERIFY_TOKEN = process.env.WHATSAPP_VERIFY_TOKEN || 'XALAT@app2027';
+// ڕێکخستنەکانی Bulk SMS Iraq / VerifyWay API v5
+const VERIFYWAY_API_KEY = process.env.VERIFYWAY_API_KEY || process.env.VERIFY_WAY_KEY || '';
+const BULKSMS_SENDER_ID = (process.env.BULKSMS_SENDER_ID || 'xallat').toLowerCase();
+const BULKSMS_LANG = process.env.BULKSMS_LANG || 'en';
+const BULKSMS_BASE_URL = 'https://api.bulksmsiraq.com/api/v5';
 
 if (process.env.VAPID_PUBLIC_KEY && process.env.VAPID_PRIVATE_KEY) {
   webpush.setVapidDetails(
@@ -87,9 +89,20 @@ function normalizeDigits(str = '') {
   return String(str).replace(/[٠-٩۰-۹]/g, d => map[d] || d);
 }
 
+// 10 ژمارەی کۆتایی بێ 0 و بێ 964 (بۆ نموونە 7503793203)
 function normalizePhone(phone = '') {
   const digits = normalizeDigits(phone).replace(/\D/g, '');
   if (digits.length >= 10) return digits.slice(-10);
+  return digits;
+}
+
+// فۆرماتی نێودەوڵەتی عێراق بۆ Bulk SMS Iraq (بۆ نموونە 9647503793203)
+function formatIraqInternational(phone = '') {
+  const digits = normalizeDigits(phone).replace(/\D/g, '');
+  if (!digits) return '';
+  if (digits.startsWith('964') && digits.length === 13) return digits;
+  if (digits.startsWith('07') && digits.length === 11) return '964' + digits.slice(1);
+  if (digits.startsWith('7') && digits.length === 10) return '964' + digits;
   return digits;
 }
 
@@ -147,44 +160,75 @@ async function findUserKeyAndRecord(userIdOrPhone) {
   }
 
   const targetLower = String(userIdOrPhone).toLowerCase();
+  const normalizedTarget = normalizePhone(userIdOrPhone);
+
   for (const [k, u] of Object.entries(usersObj)) {
-    if (u && u.id && String(u.id).toLowerCase() === targetLower) {
+    if (!u) continue;
+    if (u.id && String(u.id).toLowerCase() === targetLower) {
+      return { key: k, user: u };
+    }
+    if (normalizedTarget && (normalizePhone(k) === normalizedTarget || normalizePhone(u.phone || '') === normalizedTarget)) {
       return { key: k, user: u };
     }
   }
   return null;
 }
 
+// ناردنی OTP لە ڕێگەی Bulk SMS Iraq API v5 (WhatsApp + Fallback بۆ SMS)
+async function sendBulkSmsIraqOtp({ intlPhone, channel = 'whatsapp', fallback = 'sms', customCode = '' }) {
+  if (!VERIFYWAY_API_KEY) {
+    return { sent: false, reason: 'VERIFYWAY_API_KEY لە Environment Variablesـی Render دانەنراوە' };
+  }
+
+  const useAutoMessage = !customCode || String(customCode).toLowerCase() === 'auto';
+
+  const payload = {
+    recipient: intlPhone,
+    sender_id: BULKSMS_SENDER_ID,
+    channel: channel === 'sms' ? 'sms' : 'whatsapp',
+    fallback: channel === 'sms' ? 'whatsapp' : fallback,
+    message: useAutoMessage ? 'auto' : String(customCode),
+    lang: BULKSMS_LANG
+  };
+
+  const res = await fetch(`${BULKSMS_BASE_URL}/otp/send`, {
+    method: 'POST',
+    headers: {
+      'Authorization': `Bearer ${VERIFYWAY_API_KEY}`,
+      'Content-Type': 'application/json',
+      'Accept': 'application/json'
+    },
+    body: JSON.stringify(payload)
+  });
+
+  const result = await res.json().catch(() => ({}));
+
+  if (!res.ok || result.status !== 'success') {
+    const errMsg = result.error?.message || result.message || `HTTP ${res.status}`;
+    const errCode = result.error?.code || result.code || '';
+    console.error('[BULKSMS OTP SEND FAILED]', { status: res.status, errCode, errMsg, result });
+    return {
+      sent: false,
+      code: errCode,
+      reason: errMsg,
+      raw: result
+    };
+  }
+
+  console.log('[BULKSMS OTP SENT]', intlPhone, JSON.stringify(result));
+  return {
+    sent: true,
+    data: result.data || result,
+    raw: result
+  };
+}
+
 app.get('/', (req, res) => {
   res.status(200).json({
     status: 'OK',
-    service: 'Xalat SMS & Push Server',
+    service: 'Xalat BulkSMSIraq OTP & Push Server',
     timestamp: new Date().toISOString()
   });
-});
-
-// WhatsApp Cloud API Webhook Verification (GET)
-app.get('/whatsapp-webhooks', (req, res) => {
-  const mode = req.query['hub.mode'];
-  const token = req.query['hub.verify_token'];
-  const challenge = req.query['hub.challenge'];
-
-  if (mode === 'subscribe' && token === WHATSAPP_VERIFY_TOKEN) {
-    console.log('WhatsApp webhook verified successfully');
-    return res.status(200).send(challenge);
-  }
-  return res.sendStatus(403);
-});
-
-// WhatsApp Cloud API Incoming Events (POST)
-app.post('/whatsapp-webhooks', async (req, res) => {
-  try {
-    console.log('Incoming WhatsApp webhook event:', JSON.stringify(req.body));
-    return res.status(200).send('EVENT_RECEIVED');
-  } catch (err) {
-    console.error('[WHATSAPP WEBHOOK ERROR]', err);
-    return res.sendStatus(500);
-  }
 });
 
 async function handleIncomingSms(req, res) {
@@ -360,20 +404,157 @@ app.post('/send-push', async (req, res) => {
   }
 });
 
-// تێبینی زۆر گرنگ: لە کۆنسۆڵەکەتدا داواکارییەک بۆ /send-otp دەکرا بۆ گەڕاندنەوەی وشەی نهێنی
-app.post('/api/send-otp', async (req, res) => {
+// ناردنی کۆدی OTP لە ڕێگەی Bulk SMS Iraq (WhatsApp + Fallback بۆ SMS)
+async function handleSendOtp(req, res) {
   try {
-    const { phone, email, target, code, type } = req.body || {};
-    console.log('OTP Request received:', { phone, email, target, type });
+    const body = req.body || {};
+    const rawPhone = body.phone || body.target || body.recipient || '';
+    const email = body.email || '';
+    const channel = (body.channel || body.type || 'whatsapp').toLowerCase();
+    const customCode = body.code ? normalizeDigits(body.code).trim() : '';
+
+    const normalizedPhone = normalizePhone(rawPhone);
+    const intlPhone = formatIraqInternational(rawPhone);
+
+    console.log('OTP Request received:', {
+      rawPhone,
+      normalizedPhone,
+      intlPhone,
+      email,
+      channel
+    });
+
+    if (!normalizedPhone || normalizedPhone.length < 10) {
+      return res.status(400).json({
+        ok: false,
+        error: 'ژمارەی مۆبایل نادروستە'
+      });
+    }
+
+    const sendResult = await sendBulkSmsIraqOtp({
+      intlPhone,
+      channel,
+      fallback: channel === 'sms' ? 'whatsapp' : 'sms',
+      customCode
+    });
+
+    if (!sendResult.sent) {
+      return res.status(502).json({
+        ok: false,
+        sent: false,
+        error: sendResult.reason,
+        errorCode: sendResult.code || null
+      });
+    }
+
+    const serverOtp = sendResult.data?.otp || sendResult.data?.code || customCode || 'AUTO_MANAGED';
+    const verificationId = sendResult.data?.id || sendResult.data?.verification_id || sendResult.data?.reference_id || sendResult.raw?.id || '';
+    const now = Date.now();
+
+    await fbSet(`otp_codes/${normalizedPhone}`, {
+      phone: normalizedPhone,
+      intlPhone,
+      code: String(serverOtp),
+      verificationId: String(verificationId),
+      provider: 'bulksmsiraq',
+      channel,
+      createdAt: now,
+      expiresAt: now + 5 * 60 * 1000,
+      verified: false
+    });
+
     return res.status(200).json({
       ok: true,
-      message: 'OTP endpoint reached successfully'
+      sent: true,
+      provider: 'bulksmsiraq',
+      channel,
+      phone: intlPhone,
+      verificationId: verificationId || undefined,
+      message: 'کۆدی دڵنیاکردنەوە بە سەرکەوتوویی نێردرا'
     });
   } catch (err) {
     console.error('[SEND OTP ERROR]', err);
     return res.status(500).json({ ok: false, error: err.message });
   }
-});
+}
+
+// پشتڕاستکردنەوەی کۆدی OTP کە بەکارهێنەر دەینووسێت
+async function handleVerifyOtp(req, res) {
+  try {
+    const body = req.body || {};
+    const rawPhone = body.phone || body.target || body.recipient || '';
+    const inputCode = normalizeDigits(body.code || body.otp || '').trim();
+    const normalizedPhone = normalizePhone(rawPhone);
+    const intlPhone = formatIraqInternational(rawPhone);
+
+    if (!normalizedPhone || !inputCode) {
+      return res.status(400).json({ ok: false, error: 'ژمارە یان کۆد نەنووسراوە' });
+    }
+
+    const record = await fbGet(`otp_codes/${normalizedPhone}`);
+
+    // ئەگەر کۆدەکە لە Firebase بە دیاریکراوی هەبوو، سەرەتا لێرە پشکنینی بۆ دەکەین
+    if (record && record.code && record.code !== 'AUTO_MANAGED') {
+      if (Date.now() > Number(record.expiresAt || 0)) {
+        return res.status(400).json({ ok: false, error: 'کاتی کۆدەکە بەسەرچووە، داوای کۆدێکی نوێ بکە' });
+      }
+      if (String(record.code) !== inputCode) {
+        return res.status(400).json({ ok: false, error: 'کۆدەکە هەڵەیە' });
+      }
+    } else if (VERIFYWAY_API_KEY) {
+      // ئەگەر message: 'auto' بوو و Bulk SMS Iraq خۆی کۆدەکەی دروست کردبوو، لە ڕێگەی API پشتڕاستی دەکەینەوە
+      const verifyPayload = {
+        recipient: intlPhone,
+        otp: inputCode,
+        code: inputCode
+      };
+      if (record?.verificationId) {
+        verifyPayload.id = record.verificationId;
+        verifyPayload.verification_id = record.verificationId;
+      }
+
+      const verifyRes = await fetch(`${BULKSMS_BASE_URL}/otp/verify`, {
+        method: 'POST',
+        headers: {
+          'Authorization': `Bearer ${VERIFYWAY_API_KEY}`,
+          'Content-Type': 'application/json',
+          'Accept': 'application/json'
+        },
+        body: JSON.stringify(verifyPayload)
+      });
+
+      const verifyData = await verifyRes.json().catch(() => ({}));
+      if (!verifyRes.ok || verifyData.status !== 'success') {
+        return res.status(400).json({
+          ok: false,
+          error: verifyData.error?.message || 'کۆدەکە هەڵەیە یان بەسەرچووە'
+        });
+      }
+    } else {
+      return res.status(400).json({ ok: false, error: 'هیچ کۆدێکی چالاک نەدۆزرایەوە' });
+    }
+
+    await fbPatch(`otp_codes/${normalizedPhone}`, {
+      verified: true,
+      verifiedAt: Date.now()
+    });
+
+    return res.status(200).json({
+      ok: true,
+      verified: true,
+      phone: normalizedPhone,
+      message: 'کۆدەکە بە سەرکەوتوویی پشتڕاستکرایەوە'
+    });
+  } catch (err) {
+    console.error('[VERIFY OTP ERROR]', err);
+    return res.status(500).json({ ok: false, error: err.message });
+  }
+}
+
+app.post('/api/send-otp', handleSendOtp);
+app.post('/send-otp', handleSendOtp);
+app.post('/api/verify-otp', handleVerifyOtp);
+app.post('/verify-otp', handleVerifyOtp);
 
 const PORT = process.env.PORT || 10000;
 app.listen(PORT, () => {
