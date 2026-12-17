@@ -131,14 +131,14 @@ function extractSenderAndAmount(text = '') {
 
   let amount = 0;
   const amountPatterns = [
-    /(?:بڕی|مبلغ|amount|iqd|دینار|دينار)\s*[:\-]?\s*([0-9][0-9,\.]*)/i,
-    /([0-9][0-9,\.]*)\s*(?:iqd|دینار|دينار)/i,
-    /(?:received|وەرگیرا|تم استلام)\s*([0-9][0-9,\.]*)/i
+    /(?:بڕی|مبلغ|amount|iqd|دینار|دينار)\s*[:\-]?\s*([0-9][0-9,\.\s]*)/i,
+    /([0-9][0-9,\.\s]*)\s*(?:iqd|دینار|دينار)/i,
+    /(?:received|وەرگیرا|تم استلام)\s*([0-9][0-9,\.\s]*)/i
   ];
   for (const pat of amountPatterns) {
     const m = clean.match(pat);
     if (m && m[1]) {
-      const val = parseFloat(m[1].replace(/,/g, ''));
+      const val = parseFloat(m[1].replace(/[,\s]/g, ''));
       if (!isNaN(val) && val > 0) {
         amount = val;
         break;
@@ -161,7 +161,7 @@ function extractSenderAndAmount(text = '') {
 }
 
 function detectCarrier(text = '') {
-  const t = text.toLowerCase();
+  const t = String(text || '').toLowerCase();
   if (t.includes('fastpay') || t.includes('فاست')) return 'fastpay';
   if (t.includes('fib') || t.includes('first iraqi')) return 'fib';
   if (t.includes('zain') || t.includes('زین') || t.includes('زين')) return 'zaincash';
@@ -247,23 +247,26 @@ async function sendBulkSmsOtp(intlPhone, channel = 'whatsapp') {
 async function handleSendOtp(req, res) {
   try {
     const body = req.body || {};
-    const rawPhone = body.phone || body.mobile || '';
+    const rawPhone = body.phone || body.e164Phone || body.mobile || '';
     const normalizedPhone = normalizePhone(rawPhone);
     const intlPhone = formatIntlPhone(rawPhone);
     const email = (body.email || '').trim().toLowerCase();
     const channel = (body.channel || 'whatsapp').toLowerCase();
+    const purpose = body.purpose || 'register';
 
     console.log('OTP Request received:', {
       rawPhone,
       normalizedPhone,
       intlPhone,
       email,
-      channel
+      channel,
+      purpose
     });
 
     if (!normalizedPhone || normalizedPhone.length < 10) {
       return res.status(400).json({
         ok: false,
+        success: false,
         error: 'تکایە ژمارەی مۆبایل بە دروستی بنووسە (١٠ ژمارە).'
       });
     }
@@ -279,6 +282,7 @@ async function handleSendOtp(req, res) {
       intlPhone,
       email,
       channel,
+      purpose,
       verification_id: apiRes.verification_id || null,
       provider: apiRes.sent ? 'bulksms' : 'local',
       verified: false,
@@ -286,24 +290,24 @@ async function handleSendOtp(req, res) {
       expiresAt
     };
 
-    // خەزنکردن لە Firebase لە ڕێگەی Admin SDK
     await fbSet(`otp_codes/${normalizedPhone}`, otpRecord);
 
     return res.status(200).json({
       ok: true,
+      success: true,
       sent: apiRes.sent,
       provider: otpRecord.provider,
       phone: normalizedPhone,
       message: apiRes.sent
         ? 'کۆدی دڵنیاکردنەوە بە سەرکەوتوویی نێردرا.'
         : 'کۆدەکە ئامادەکرا، تکایە کۆدەکە بنووسە.',
-      // ئەگەر API کێشەی هەبوو یان لە کاتی تاقیکردنەوەدا کۆدەکە دەگەڕێنێتەوە بۆ ئەوەی بەکارهێنەر گیرنەخوات
       debugCode: !apiRes.sent ? code : undefined
     });
   } catch (err) {
     console.error('[SEND OTP ERROR]', err);
     return res.status(500).json({
       ok: false,
+      success: false,
       error: err.message || 'هەڵەیەک لە سێرڤەر ڕوویدا لە کاتی ناردنی کۆد.'
     });
   }
@@ -315,7 +319,7 @@ async function handleSendOtp(req, res) {
 async function handleVerifyOtp(req, res) {
   try {
     const body = req.body || {};
-    const rawPhone = body.phone || body.mobile || '';
+    const rawPhone = body.phone || body.e164Phone || body.mobile || '';
     const inputCode = normalizeDigits(String(body.code || body.otp || '')).trim();
     const normalizedPhone = normalizePhone(rawPhone);
     const intlPhone = formatIntlPhone(rawPhone);
@@ -323,6 +327,7 @@ async function handleVerifyOtp(req, res) {
     if (!normalizedPhone || !inputCode) {
       return res.status(400).json({
         ok: false,
+        success: false,
         error: 'ژمارەی مۆبایل و کۆدی دڵنیاکردنەوە پێویستن.'
       });
     }
@@ -331,6 +336,7 @@ async function handleVerifyOtp(req, res) {
     if (!record) {
       return res.status(404).json({
         ok: false,
+        success: false,
         error: 'هیچ کۆدێک بۆ ئەم ژمارەیە نەدۆزرایەوە، تکایە دووبارە داوای بکە.'
       });
     }
@@ -338,11 +344,11 @@ async function handleVerifyOtp(req, res) {
     if (record.expiresAt && Date.now() > record.expiresAt) {
       return res.status(400).json({
         ok: false,
+        success: false,
         error: 'کاتی کۆدەکە بەسەرچووە، تکایە کۆدێکی نوێ داوا بکە.'
       });
     }
 
-    // ئەگەر لە ڕێگەی BulkSMS / VerifyWay نێردرابوو
     if (record.provider === 'bulksms' && VERIFYWAY_API_KEY) {
       const verifyPayload = {
         recipient: intlPhone,
@@ -365,19 +371,19 @@ async function handleVerifyOtp(req, res) {
 
       const verifyData = await verifyRes.json().catch(() => ({}));
       if (!verifyRes.ok || (verifyData.status && verifyData.status !== 'success')) {
-        // پشکنینی کۆدی یەدەگ ئەگەر هەبوو
-        if (record.code !== inputCode) {
+        if (String(record.code) !== inputCode) {
           return res.status(400).json({
             ok: false,
+            success: false,
             error: verifyData.message || 'کۆدەکە هەڵەیە، تکایە دڵنیابەرەوە.'
           });
         }
       }
     } else {
-      // پشکنینی کۆدی ناوخۆیی
       if (String(record.code) !== inputCode) {
         return res.status(400).json({
           ok: false,
+          success: false,
           error: 'کۆدی دڵنیاکردنەوە هەڵەیە.'
         });
       }
@@ -390,38 +396,90 @@ async function handleVerifyOtp(req, res) {
 
     return res.status(200).json({
       ok: true,
+      success: true,
       verified: true,
       phone: normalizedPhone,
       message: 'کۆدەکە بە سەرکەوتوویی پشتڕاستکرایەوە.'
     });
   } catch (err) {
     console.error('[VERIFY OTP ERROR]', err);
-    return res.status(500).json({ ok: false, error: err.message });
+    return res.status(500).json({ ok: false, success: false, error: err.message });
   }
 }
 
 // ==========================================
-// 3. وێب هۆکی نامەی بانکی / پڕکردنەوەی دڵ (SMS Webhook)
+// 3. وەرگرتنی داواکاری کڕینی دڵ بە باڵانس لە script.js
 // ==========================================
-app.post('/api/sms-webhook', async (req, res) => {
+app.post('/api/heart-balance-request', async (req, res) => {
+  try {
+    const body = req.body || {};
+    const reqId = String(body.reqId || `req_${Date.now()}_${Math.floor(Math.random() * 1000)}`);
+    const userId = String(body.userId || '').trim();
+    const userName = String(body.userName || '').trim();
+    const accountPhone = normalizePhone(body.accountPhone || userId || '');
+    const senderPhone = normalizePhone(body.senderPhone || '');
+    const receiverPhone = normalizePhone(body.receiverPhone || '');
+    const hearts = Math.max(1, Number(body.hearts || 1));
+    const amount = Number(body.amount || 0);
+    const paymentMethod = String(body.paymentMethod || 'باڵانس / مۆبایل').trim();
+    const timestamp = Number(body.timestamp || Date.now());
+
+    const record = {
+      id: reqId,
+      reqId,
+      userId: userId || accountPhone,
+      userName,
+      userPhone: accountPhone,
+      senderPhone,
+      receiverPhone,
+      hearts,
+      amount,
+      price: amount,
+      paymentMethod,
+      status: 'pending',
+      createdAt: timestamp,
+      timestamp
+    };
+
+    await fbSet(`heartRequests/${reqId}`, record);
+
+    return res.status(200).json({
+      ok: true,
+      success: true,
+      reqId,
+      request: record
+    });
+  } catch (err) {
+    console.error('[HEART BALANCE REQUEST ERROR]', err);
+    return res.status(500).json({ ok: false, success: false, error: err.message });
+  }
+});
+
+// ==========================================
+// 4. وێب هۆکی نامەی بانکی / باڵانس / پڕکردنەوەی دڵ (SMS Webhook)
+// ==========================================
+async function handleSmsWebhook(req, res) {
   try {
     const secret = req.headers['x-webhook-secret'] || req.query.secret || req.body?.secret;
     if (SMS_WEBHOOK_SECRET && secret !== SMS_WEBHOOK_SECRET) {
-      return res.status(401).json({ ok: false, error: 'Unauthorized webhook secret' });
+      return res.status(401).json({ ok: false, success: false, error: 'Unauthorized webhook secret' });
     }
 
     const body = req.body || {};
-    const messageText = body.message || body.text || body.body || '';
-    const senderHeader = body.sender || body.from || '';
+    const messageText = String(body.message || body.text || body.body || body.content || '').trim();
+    const senderHeader = String(body.sender || body.from || body.phone || body.simNumber || '').trim();
     const carrier = detectCarrier(`${senderHeader} ${messageText}`);
     const { amount, sender } = extractSenderAndAmount(messageText);
+    const normSender = normalizePhone(sender);
+    const normReceiverHeader = normalizePhone(senderHeader);
 
     const logEntry = {
       rawText: messageText,
       senderHeader,
+      receiverPhone: normReceiverHeader,
       carrier,
       parsedAmount: amount,
-      parsedSender: sender,
+      parsedSender: normSender || sender,
       receivedAt: Date.now(),
       matched: false
     };
@@ -434,8 +492,7 @@ app.post('/api/sms-webhook', async (req, res) => {
     let matchedRequest = null;
 
     if (amount > 0) {
-      if (sender) {
-        const normSender = normalizePhone(sender);
+      if (normSender) {
         matchedRequest = pendingList.find(r => {
           const rPhone = normalizePhone(r.senderPhone || r.senderAccount || r.userPhone || '');
           const rAmount = Number(r.price || r.amount || 0);
@@ -451,9 +508,11 @@ app.post('/api/sms-webhook', async (req, res) => {
             const ts = Number(r.createdAt || r.timestamp || 0);
             const sameAmount = rAmount === amount;
             const recent = ts >= thirtyMinsAgo;
+            const rReceiver = normalizePhone(r.receiverPhone || '');
+            const receiverOk = !rReceiver || !normReceiverHeader || rReceiver === normReceiverHeader;
             const rCarrier = (r.carrier || r.paymentMethod || '').toLowerCase();
             const carrierOk = !rCarrier || carrier === 'unknown' || rCarrier.includes(carrier) || carrier.includes(rCarrier);
-            return sameAmount && recent && carrierOk;
+            return sameAmount && recent && receiverOk && carrierOk;
           })
           .sort((a, b) => (a.createdAt || 0) - (b.createdAt || 0));
 
@@ -477,7 +536,8 @@ app.post('/api/sms-webhook', async (req, res) => {
         status: 'approved',
         approvedAt: Date.now(),
         autoApproved: true,
-        matchedSms: messageText
+        matchedSms: messageText,
+        receiverPhone: normReceiverHeader || matchedRequest.receiverPhone || ''
       });
 
       logEntry.matched = true;
@@ -489,15 +549,20 @@ app.post('/api/sms-webhook', async (req, res) => {
 
     return res.status(200).json({
       ok: true,
+      success: true,
       matched: logEntry.matched,
       amount,
-      sender
+      sender: normSender || sender,
+      receiverPhone: normReceiverHeader
     });
   } catch (err) {
     console.error('[SMS WEBHOOK ERROR]', err);
-    return res.status(500).json({ ok: false, error: err.message });
+    return res.status(500).json({ ok: false, success: false, error: err.message });
   }
-});
+}
+
+app.post('/api/sms-webhook', handleSmsWebhook);
+app.post('/sms-webhook', handleSmsWebhook);
 
 // ڕاوتەکان (Routes)
 app.get('/', (req, res) => {
