@@ -18,6 +18,7 @@ const BULKSMS_SENDER_ID = (process.env.BULKSMS_SENDER_ID || "").trim();
 const VAPID_PUBLIC_KEY = (process.env.VAPID_PUBLIC_KEY || "").trim();
 const VAPID_PRIVATE_KEY = (process.env.VAPID_PRIVATE_KEY || "").trim();
 const FIREBASE_DB_URL = (process.env.FIREBASE_DB_URL || "").trim();
+const MAX_HEARTS = Number(process.env.MAX_HEARTS || 10);
 
 if (VAPID_PUBLIC_KEY && VAPID_PRIVATE_KEY) {
   try {
@@ -83,10 +84,20 @@ function generateOtpCode() {
 
 function extractAmountFromSms(text) {
   const t = String(text || "");
-  // Match common Iraqi balance transfer formats (IQD / dinar / numbers like 1000, 5,000, 10000)
   const match = t.match(/(\d{1,3}(?:[.,]\d{3})+|\d{3,6})/);
   if (!match) return 0;
   return Number(match[1].replace(/[.,]/g, "")) || 0;
+}
+
+function isAuthorizedSecret(req) {
+  const expectedSecret = SMS_WEBHOOK_SECRET || "XALAT_SMS_WEBHOOK_SECRET";
+  const incomingSecret = String(
+    req.headers["x-webhook-secret"] ||
+      req.query.secret ||
+      (req.body && req.body.secret) ||
+      ""
+  ).trim();
+  return incomingSecret === expectedSecret;
 }
 
 async function sendViaVerifyWay(e164Phone, code, channel) {
@@ -104,13 +115,158 @@ async function sendViaVerifyWay(e164Phone, code, channel) {
         recipient: e164Phone,
         type: "otp",
         code: code,
-        channel: channel // "whatsapp" or "sms"
+        channel: channel
       })
     });
     const data = await res.json().catch(() => ({}));
     return { ok: res.ok && data.status !== "error" && data.success !== false, data };
   } catch (err) {
     return { ok: false, error: err.message };
+  }
+}
+
+async function findUserKeyByPhoneOrId(dbRef, { phone, userId }) {
+  const norm = normalizeIraqPhone(phone);
+  const candidates = [];
+  if (norm) candidates.push(`0${norm}`, norm);
+  if (userId) candidates.push(String(userId).trim());
+
+  for (const key of candidates) {
+    const snap = await dbRef.ref(`users/${key}`).once("value");
+    if (snap.exists()) return key;
+  }
+
+  const allSnap = await dbRef.ref("users").once("value");
+  const users = allSnap.val() || {};
+  for (const [key, u] of Object.entries(users)) {
+    if (!u) continue;
+    if (norm && normalizeIraqPhone(u.phone) === norm) return key;
+    if (userId && String(u.id || "").toLowerCase() === String(userId).toLowerCase()) return key;
+  }
+  return null;
+}
+
+// ========================
+// Push Handler (shared by /api/send-push & /send-notification)
+// ========================
+async function handleSendPush(req, res) {
+  try {
+    if (!isAuthorizedSecret(req)) {
+      return res.status(403).json({ success: false, message: "Unauthorized" });
+    }
+    if (!db) {
+      return res.status(500).json({ success: false, message: "Firebase ئامادە نییە" });
+    }
+
+    const { title, body, url = "./index.html", targetPhone, targetUserId } = req.body || {};
+    if (!title || !body) {
+      return res.status(400).json({ success: false, message: "title و body پێویستن." });
+    }
+
+    const targetNorm = normalizeIraqPhone(targetPhone);
+    const [usersSnap, tokensSnap] = await Promise.all([
+      db.ref("users").once("value"),
+      db.ref("fcmTokens").once("value")
+    ]);
+
+    const users = usersSnap.val() || {};
+    const fcmTokensNode = tokensSnap.val() || {};
+
+    const seenTokens = new Set();
+    const tokenEntries = [];
+
+    const addToken = (source, key, token) => {
+      const clean = typeof token === "string" ? token.trim() : "";
+      if (!clean || seenTokens.has(clean)) return;
+      seenTokens.add(clean);
+      tokenEntries.push({ source, key, token: clean });
+    };
+
+    // 1) Collect from users node
+    for (const [key, u] of Object.entries(users)) {
+      if (!u || u.notifPermission !== "granted") continue;
+      if (targetNorm && normalizeIraqPhone(u.phone) !== targetNorm) continue;
+      if (targetUserId && String(u.id || "").toLowerCase() !== String(targetUserId).toLowerCase()) continue;
+      addToken("users", key, u.fcmToken);
+    }
+
+    // 2) Also collect from fcmTokens node (fallback / compatibility)
+    for (const [key, val] of Object.entries(fcmTokensNode)) {
+      const token = typeof val === "string" ? val : (val && val.token) || (val && val.fcmToken);
+      const phone = (val && val.phone) || key;
+      const uid = (val && val.userId) || "";
+      if (targetNorm && normalizeIraqPhone(phone) !== targetNorm) continue;
+      if (targetUserId && String(uid).toLowerCase() !== String(targetUserId).toLowerCase()) continue;
+      addToken("fcmTokens", key, token);
+    }
+
+    if (tokenEntries.length === 0) {
+      return res.json({
+        success: true,
+        sentCount: 0,
+        failedCount: 0,
+        message: "هیچ بەکارهێنەرێک fcmTokenـی چالاکی نییە."
+      });
+    }
+
+    const tokens = tokenEntries.map((t) => t.token);
+    const message = {
+      notification: { title: String(title), body: String(body) },
+      webpush: {
+        notification: {
+          title: String(title),
+          body: String(body),
+          icon: "./app-icon-192.png",
+          badge: "./app-icon-192.png",
+          dir: "rtl",
+          lang: "ku"
+        },
+        fcmOptions: { link: String(url) }
+      },
+      data: {
+        title: String(title),
+        body: String(body),
+        url: String(url),
+        timestamp: String(Date.now())
+      },
+      tokens
+    };
+
+    const response = await admin.messaging().sendEachForMulticast(message);
+
+    // Cleanup invalid/expired tokens automatically from both nodes
+    const cleanupPromises = [];
+    response.responses.forEach((resp, idx) => {
+      if (!resp.success && resp.error) {
+        const code = resp.error.code || "";
+        if (
+          code === "messaging/registration-token-not-registered" ||
+          code === "messaging/invalid-registration-token"
+        ) {
+          const entry = tokenEntries[idx];
+          if (entry) {
+            if (entry.source === "users") {
+              cleanupPromises.push(db.ref(`users/${entry.key}/fcmToken`).remove());
+            } else {
+              cleanupPromises.push(db.ref(`fcmTokens/${entry.key}`).remove());
+            }
+          }
+        }
+      }
+    });
+    if (cleanupPromises.length > 0) {
+      await Promise.allSettled(cleanupPromises);
+    }
+
+    return res.json({
+      success: true,
+      sentCount: response.successCount,
+      failedCount: response.failureCount,
+      cleanedTokens: cleanupPromises.length
+    });
+  } catch (err) {
+    console.error("send-push error:", err);
+    return res.status(500).json({ success: false, message: err.message || "هەڵە لە ناردنی نۆتیفیکەیشن" });
   }
 }
 
@@ -153,7 +309,6 @@ app.post("/api/send-otp", async (req, res) => {
     let usedChannel = channel === "sms" ? "sms" : "whatsapp";
     let sendResult = await sendViaVerifyWay(finalE164, code, usedChannel);
 
-    // Explicit fallback: if WhatsApp fails, automatically send via SMS
     if (!sendResult.ok && usedChannel === "whatsapp") {
       usedChannel = "sms";
       sendResult = await sendViaVerifyWay(finalE164, code, "sms");
@@ -218,7 +373,56 @@ app.post("/api/verify-otp", async (req, res) => {
   }
 });
 
-// 3) Heart Balance Purchase Request
+// 3) Register / Update User FCM Token (writes to both users and fcmTokens)
+app.post("/api/register-fcm-token", async (req, res) => {
+  try {
+    if (!isAuthorizedSecret(req)) {
+      return res.status(403).json({ success: false, message: "Unauthorized" });
+    }
+    if (!db) {
+      return res.status(500).json({ success: false, message: "Firebase ئامادە نییە" });
+    }
+
+    const { phone, userId, fcmToken, notifPermission = "granted", devicePlatform = "mobile" } = req.body || {};
+    const token = String(fcmToken || "").trim();
+    if (!token) {
+      return res.status(400).json({ success: false, message: "fcmToken پێویستە" });
+    }
+
+    const userKey = await findUserKeyByPhoneOrId(db, { phone, userId });
+    if (!userKey) {
+      return res.status(404).json({ success: false, message: "بەکارهێنەر نەدۆزرایەوە" });
+    }
+
+    const now = Date.now();
+    await Promise.all([
+      db.ref(`users/${userKey}`).update({
+        fcmToken: token,
+        notifPermission,
+        devicePlatform,
+        fcmUpdatedAt: now
+      }),
+      db.ref(`fcmTokens/${userKey}`).set({
+        token,
+        phone: normalizeIraqPhone(phone),
+        userId: userId || "",
+        devicePlatform,
+        updatedAt: now
+      })
+    ]);
+
+    res.json({ success: true, userKey });
+  } catch (err) {
+    console.error("register-fcm-token error:", err);
+    res.status(500).json({ success: false, message: "هەڵە لە پاشەکەوتکردنی تۆکن" });
+  }
+});
+
+// 4) Send FCM Push Notification (both routes supported)
+app.post("/api/send-push", handleSendPush);
+app.post("/send-notification", handleSendPush);
+
+// 5) Heart Balance Purchase Request
 app.post("/api/heart-balance-request", async (req, res) => {
   try {
     const payload = req.body || {};
@@ -262,10 +466,9 @@ app.post("/api/heart-balance-request", async (req, res) => {
   }
 });
 
-// 4) SMS Forwarder Webhook
+// 6) SMS Forwarder Webhook
 app.post("/api/sms-webhook", async (req, res) => {
   try {
-    // Verify shared secret if configured in Render
     if (SMS_WEBHOOK_SECRET) {
       const incomingSecret = String(
         req.headers["x-webhook-secret"] ||
@@ -306,7 +509,6 @@ app.post("/api/sms-webhook", async (req, res) => {
       return res.json({ success: true, matched: false, logId, amount });
     }
 
-    // Match against pending heartRequests from last 30 minutes
     const now = Date.now();
     const thirtyMinAgo = now - 30 * 60 * 1000;
     const reqSnap = await db
@@ -322,7 +524,6 @@ app.post("/api/sms-webhook", async (req, res) => {
 
     let matchedReq = null;
 
-    // 1st priority: exact senderPhone match
     if (senderNorm) {
       const exactSender = pendingList.filter((r) => r.senderPhone === senderNorm);
       if (exactSender.length === 1) {
@@ -330,7 +531,6 @@ app.post("/api/sms-webhook", async (req, res) => {
       }
     }
 
-    // 2nd priority: unique pending request with exact amount in last 30 min
     if (!matchedReq && pendingList.length === 1) {
       matchedReq = pendingList[0];
     }
@@ -345,22 +545,43 @@ app.post("/api/sms-webhook", async (req, res) => {
       });
     }
 
-    // Approve request and add hearts to user
+    const userKey = await findUserKeyByPhoneOrId(db, {
+      phone: matchedReq.accountPhone || matchedReq.senderPhone,
+      userId: matchedReq.userId
+    });
+
+    if (!userKey) {
+      return res.json({
+        success: true,
+        matched: false,
+        reason: "user_not_found",
+        reqId: matchedReq.reqId,
+        logId,
+        amount
+      });
+    }
+
     await db.ref(`heartRequests/${matchedReq.reqId}`).update({
       status: "approved",
       approvedAt: now,
-      matchedSmsLogId: logId
+      matchedSmsLogId: logId,
+      resolvedUserKey: userKey
     });
 
-    const userHeartsRef = db.ref(`users/${matchedReq.userId}/hearts`);
-    await userHeartsRef.transaction((current) => (Number(current) || 0) + Number(matchedReq.hearts || 0));
+    const userHeartsRef = db.ref(`users/${userKey}/hearts`);
+    await userHeartsRef.transaction((current) => {
+      const next = (Number(current) || 0) + Number(matchedReq.hearts || 0);
+      return Math.min(next, MAX_HEARTS);
+    });
 
     res.json({
       success: true,
       matched: true,
       reqId: matchedReq.reqId,
+      userKey,
       userId: matchedReq.userId,
       heartsAdded: matchedReq.hearts,
+      maxHearts: MAX_HEARTS,
       logId
     });
   } catch (err) {
