@@ -1,7 +1,6 @@
 const express = require("express");
 const cors = require("cors");
 const admin = require("firebase-admin");
-const webpush = require("web-push");
 
 const app = express();
 app.use(cors());
@@ -14,23 +13,8 @@ app.use(express.urlencoded({ extended: true }));
 const PORT = process.env.PORT || 3000;
 const SMS_WEBHOOK_SECRET = (process.env.SMS_WEBHOOK_SECRET || "").trim();
 const VERIFYWAY_API_KEY = (process.env.VERIFYWAY_API_KEY || "").trim();
-const BULKSMS_SENDER_ID = (process.env.BULKSMS_SENDER_ID || "").trim();
-const VAPID_PUBLIC_KEY = (process.env.VAPID_PUBLIC_KEY || "").trim();
-const VAPID_PRIVATE_KEY = (process.env.VAPID_PRIVATE_KEY || "").trim();
 const FIREBASE_DB_URL = (process.env.FIREBASE_DB_URL || "").trim();
-const MAX_HEARTS = Number(process.env.MAX_HEARTS || 10);
-
-if (VAPID_PUBLIC_KEY && VAPID_PRIVATE_KEY) {
-  try {
-    webpush.setVapidDetails(
-      "mailto:admin@prsyar-w-xalat.local",
-      VAPID_PUBLIC_KEY,
-      VAPID_PRIVATE_KEY
-    );
-  } catch (err) {
-    console.warn("VAPID setup warning:", err.message);
-  }
-}
+const MAX_HEARTS = Number(process.env.MAX_HEARTS || 100);
 
 // ========================
 // Firebase Admin Setup
@@ -84,9 +68,16 @@ function generateOtpCode() {
 
 function extractAmountFromSms(text) {
   const t = String(text || "");
-  const match = t.match(/(\d{1,3}(?:[.,]\d{3})+|\d{3,6})/);
-  if (!match) return 0;
-  return Number(match[1].replace(/[.,]/g, "")) || 0;
+  // Extract all candidate numbers (with optional commas/dots as thousand separators)
+  const matches = t.match(/\d{1,3}(?:[.,]\d{3})+|\d{3,6}/g) || [];
+  for (const m of matches) {
+    const num = Number(m.replace(/[.,]/g, ""));
+    // Ignore obvious phone prefixes or tiny numbers
+    if (num >= 250 && num <= 250000) {
+      return num;
+    }
+  }
+  return 0;
 }
 
 function isAuthorizedSecret(req) {
@@ -147,7 +138,7 @@ async function findUserKeyByPhoneOrId(dbRef, { phone, userId }) {
 }
 
 // ========================
-// Push Handler (shared by /api/send-push & /send-notification)
+// Push Handler
 // ========================
 async function handleSendPush(req, res) {
   try {
@@ -182,7 +173,6 @@ async function handleSendPush(req, res) {
       tokenEntries.push({ source, key, token: clean });
     };
 
-    // 1) Collect from users node
     for (const [key, u] of Object.entries(users)) {
       if (!u || u.notifPermission !== "granted") continue;
       if (targetNorm && normalizeIraqPhone(u.phone) !== targetNorm) continue;
@@ -190,7 +180,6 @@ async function handleSendPush(req, res) {
       addToken("users", key, u.fcmToken);
     }
 
-    // 2) Also collect from fcmTokens node (fallback / compatibility)
     for (const [key, val] of Object.entries(fcmTokensNode)) {
       const token = typeof val === "string" ? val : (val && val.token) || (val && val.fcmToken);
       const phone = (val && val.phone) || key;
@@ -234,7 +223,6 @@ async function handleSendPush(req, res) {
 
     const response = await admin.messaging().sendEachForMulticast(message);
 
-    // Cleanup invalid/expired tokens automatically from both nodes
     const cleanupPromises = [];
     response.responses.forEach((resp, idx) => {
       if (!resp.success && resp.error) {
@@ -282,7 +270,7 @@ app.get("/", (req, res) => {
   });
 });
 
-// 1) Send OTP (WhatsApp first, real SMS fallback)
+// 1) Send OTP (WhatsApp first, SMS fallback)
 app.post("/api/send-otp", async (req, res) => {
   try {
     const { phone, e164Phone, purpose = "register", channel = "whatsapp" } = req.body || {};
@@ -373,7 +361,7 @@ app.post("/api/verify-otp", async (req, res) => {
   }
 });
 
-// 3) Register / Update User FCM Token (writes to both users and fcmTokens)
+// 3) Register / Update User FCM Token
 app.post("/api/register-fcm-token", async (req, res) => {
   try {
     if (!isAuthorizedSecret(req)) {
@@ -418,7 +406,7 @@ app.post("/api/register-fcm-token", async (req, res) => {
   }
 });
 
-// 4) Send FCM Push Notification (both routes supported)
+// 4) Send FCM Push Notification
 app.post("/api/send-push", handleSendPush);
 app.post("/send-notification", handleSendPush);
 
@@ -426,7 +414,7 @@ app.post("/send-notification", handleSendPush);
 app.post("/api/heart-balance-request", async (req, res) => {
   try {
     const payload = req.body || {};
-    const reqId = payload.reqId || `req_${Date.now()}`;
+    const reqId = String(payload.reqId || `req_${Date.now()}`).trim();
     const userId = String(payload.userId || "").trim();
     const senderNorm = normalizeIraqPhone(payload.senderPhone || payload.senderE164);
     const receiverNorm = normalizeIraqPhone(payload.receiverPhone || payload.receiverE164);
@@ -469,18 +457,9 @@ app.post("/api/heart-balance-request", async (req, res) => {
 // 6) SMS Forwarder Webhook
 app.post("/api/sms-webhook", async (req, res) => {
   try {
-    if (SMS_WEBHOOK_SECRET) {
-      const incomingSecret = String(
-        req.headers["x-webhook-secret"] ||
-          req.query.secret ||
-          (req.body && req.body.secret) ||
-          ""
-      ).trim();
-
-      if (incomingSecret !== SMS_WEBHOOK_SECRET) {
-        console.warn("SMS Webhook rejected: invalid secret");
-        return res.status(401).json({ success: false, message: "Unauthorized webhook secret" });
-      }
+    if (!isAuthorizedSecret(req)) {
+      console.warn("SMS Webhook rejected: invalid secret");
+      return res.status(401).json({ success: false, message: "Unauthorized webhook secret" });
     }
 
     const body = req.body || {};
