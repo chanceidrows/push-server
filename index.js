@@ -99,9 +99,11 @@ function isAuthorizedSecret(req) {
 // ناردن لە ڕێگەی VerifyWay (بۆ WhatsApp یان SMS)
 async function sendViaVerifyWay(e164Phone, code, channel) {
   if (!VERIFYWAY_API_KEY) {
+    console.log("[VerifyWay] SKIP: VERIFYWAY_API_KEY not configured");
     return { ok: false, error: "VERIFYWAY_API_KEY not configured" };
   }
   try {
+    console.log(`[VerifyWay] Sending ${channel} to ${e164Phone}...`);
     const res = await fetch("https://api.verifyway.com/api/v1/", {
       method: "POST",
       headers: {
@@ -116,8 +118,10 @@ async function sendViaVerifyWay(e164Phone, code, channel) {
       })
     });
     const data = await res.json().catch(() => ({}));
+    console.log(`[VerifyWay] Status: ${res.status} | Response:`, JSON.stringify(data));
     return { ok: res.ok && data.status !== "error" && data.success !== false, data };
   } catch (err) {
+    console.error("[VerifyWay] Error:", err.message);
     return { ok: false, error: err.message };
   }
 }
@@ -125,10 +129,12 @@ async function sendViaVerifyWay(e164Phone, code, channel) {
 // ناردن لە ڕێگەی BulkSMSIraq
 async function sendViaBulkSMSIraq(normPhone, code) {
   if (!BULKSMSIRAQ_API_KEY) {
+    console.log("[BulkSMSIraq] SKIP: BULKSMSIRAQ_API_KEY not configured");
     return { ok: false, error: "BULKSMSIRAQ_API_KEY not configured" };
   }
   try {
     const recipient = toIraq964(normPhone);
+    console.log(`[BulkSMSIraq] Sending SMS to ${recipient} (Sender: ${BULKSMSIRAQ_SENDER_ID})...`);
     const res = await fetch("https://api.bulksmsiraq.com/api/v1/sms/send", {
       method: "POST",
       headers: {
@@ -144,8 +150,10 @@ async function sendViaBulkSMSIraq(normPhone, code) {
       })
     });
     const data = await res.json().catch(() => ({}));
+    console.log(`[BulkSMSIraq] Status: ${res.status} | Response:`, JSON.stringify(data));
     return { ok: res.ok && data.status !== "error" && data.success !== false, data };
   } catch (err) {
+    console.error("[BulkSMSIraq] Error:", err.message);
     return { ok: false, error: err.message };
   }
 }
@@ -317,6 +325,8 @@ app.post("/api/send-otp", async (req, res) => {
     const code = generateOtpCode();
     const expiresAt = Date.now() + 5 * 60 * 1000;
 
+    console.log(`[OTP] New request -> phone: 0${norm} | channel: ${channel} | code: ${code}`);
+
     if (db) {
       await db.ref(`otp_codes/${norm}`).set({
         code,
@@ -331,7 +341,6 @@ app.post("/api/send-otp", async (req, res) => {
     let usedChannel = channel;
     let sendResult = { ok: false, error: "No SMS provider configured" };
 
-    // ئەگەر VerifyWay کلیلەکەی دانراوە و کەناڵ وەتسئەپە
     if (channel === "whatsapp" && VERIFYWAY_API_KEY) {
       sendResult = await sendViaVerifyWay(finalE164, code, "whatsapp");
       if (!sendResult.ok && BULKSMSIRAQ_API_KEY) {
@@ -347,6 +356,7 @@ app.post("/api/send-otp", async (req, res) => {
     }
 
     if (!sendResult.ok) {
+      console.error("[OTP] FAILED:", sendResult.error || sendResult.data);
       return res.status(502).json({
         success: false,
         message: "ناردنی کۆدی دڵنیایی سەرکەوتوو نەبوو",
