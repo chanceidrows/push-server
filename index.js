@@ -16,6 +16,8 @@ const BULKSMSIRAQ_API_KEY = (process.env.BULKSMSIRAQ_API_KEY || "").trim();
 const BULKSMSIRAQ_SENDER_ID = (process.env.BULKSMSIRAQ_SENDER_ID || "xallat").trim();
 const FIREBASE_DB_URL = (process.env.FIREBASE_DB_URL || "").trim();
 const MAX_HEARTS = Number(process.env.MAX_HEARTS || 100);
+const REFERRAL_REWARD_IQD = Number(process.env.REFERRAL_REWARD_IQD || 500);
+const MIN_REDEEM_IQD = Number(process.env.MIN_REDEEM_IQD || 3000);
 
 // ========================
 // Firebase Admin Setup
@@ -52,8 +54,8 @@ function cleanDigits(val) {
 function normalizeIraqPhone(phone) {
   const d = cleanDigits(phone);
   if (!d) return "";
-  if (d.startsWith("9647") && d.length === 13) return d.slice(-10); // 7xxxxxxxxx
-  if (d.startsWith("07") && d.length === 11) return d.slice(-10);   // 7xxxxxxxxx
+  if (d.startsWith("9647") && d.length === 13) return d.slice(-10);
+  if (d.startsWith("07") && d.length === 11) return d.slice(-10);
   if (d.startsWith("7") && d.length === 10) return d;
   return d.length >= 10 ? d.slice(-10) : d;
 }
@@ -93,6 +95,18 @@ function isAuthorizedSecret(req) {
       ""
   ).trim();
   return incomingSecret === expectedSecret;
+}
+
+// خوێندنەوەی نرخی هەر دڵێک لە Firebase (بۆ داشکاندن لە ئەدمینەوە)
+async function getHeartPriceFromDb() {
+  if (!db) return 500;
+  try {
+    const snap = await db.ref("settings/heartPrice").once("value");
+    const val = Number(snap.val());
+    return val > 0 ? val : 500;
+  } catch (_) {
+    return 500;
+  }
 }
 
 // ناردنی کۆد لە ڕێگەی BulkSMSIraq (v5 OTP API - WhatsApp + SMS fallback)
@@ -289,7 +303,7 @@ app.get("/", (req, res) => {
   });
 });
 
-// 1) Send OTP (تەنیا BulkSMSIraq v5 - WhatsApp یەکەم، SMS جێگرەوە)
+// 1) Send OTP (BulkSMSIraq v5 - WhatsApp یەکەم، SMS جێگرەوە)
 app.post("/api/send-otp", async (req, res) => {
   try {
     const { phone, e164Phone, purpose = "register", channel = "whatsapp" } = req.body || {};
@@ -589,6 +603,182 @@ app.post("/api/sms-webhook", async (req, res) => {
   } catch (err) {
     console.error("sms-webhook error:", err);
     res.status(500).json({ success: false, message: "Internal webhook error" });
+  }
+});
+
+// 7) Redeem Referral Code (500 IQD per invite)
+app.post("/api/apply-referral", async (req, res) => {
+  try {
+    const { newPhone, inviteCode } = req.body || {};
+    const normNew = normalizeIraqPhone(newPhone);
+    const cleanCode = String(inviteCode || "").trim().toUpperCase();
+
+    if (!normNew || !cleanCode) {
+      return res.status(400).json({ success: false, message: "ژمارەی نوێ یان کۆدی بانگهێشت بەتاڵە" });
+    }
+    if (!db) {
+      return res.status(500).json({ success: false, message: "Firebase ئامادە نییە" });
+    }
+
+    const usedSnap = await db.ref(`referralsUsed/${normNew}`).once("value");
+    if (usedSnap.exists()) {
+      return res.status(400).json({ success: false, message: "ئەم ژمارەیە پێشتر کۆدی بانگهێشتی بەکارهێناوە" });
+    }
+
+    const usersSnap = await db.ref("users").once("value");
+    const users = usersSnap.val() || {};
+    let inviterKey = null;
+    let inviterData = null;
+
+    for (const [key, u] of Object.entries(users)) {
+      if (!u) continue;
+      const uCode = String(u.inviteCode || u.id || "").trim().toUpperCase();
+      if (uCode && uCode === cleanCode) {
+        inviterKey = key;
+        inviterData = u;
+        break;
+      }
+    }
+
+    if (!inviterKey) {
+      return res.status(404).json({ success: false, message: "کۆدی بانگهێشت نەدۆزرایەوە" });
+    }
+    if (normalizeIraqPhone(inviterData.phone) === normNew) {
+      return res.status(400).json({ success: false, message: "ناتوانیت کۆدی خۆت بەکاربهێنیت" });
+    }
+
+    const now = Date.now();
+    await db.ref(`users/${inviterKey}/walletBalance`).transaction((curr) => (Number(curr) || 0) + REFERRAL_REWARD_IQD);
+    await db.ref(`users/${inviterKey}/inviteCount`).transaction((curr) => (Number(curr) || 0) + 1);
+
+    await db.ref(`referralsUsed/${normNew}`).set({
+      inviterKey,
+      inviteCode: cleanCode,
+      rewardAmount: REFERRAL_REWARD_IQD,
+      createdAt: now
+    });
+
+    res.json({
+      success: true,
+      message: `${REFERRAL_REWARD_IQD} دینار خرایە سەر باڵانسی خاوەنی کۆدەکە`,
+      rewardAmount: REFERRAL_REWARD_IQD
+    });
+  } catch (err) {
+    console.error("apply-referral error:", err);
+    res.status(500).json({ success: false, message: "هەڵەی سێرڤەر لە بەکارهێنانی کۆدی بانگهێشت" });
+  }
+});
+
+// 8) Buy Hearts with Referral Wallet Balance (Min 3,000 IQD -> adds to locked referralHearts)
+app.post("/api/buy-hearts-with-balance", async (req, res) => {
+  try {
+    const { buyerPhone, buyerUserId, hearts } = req.body || {};
+    const heartsNum = Number(hearts || 0);
+
+    if (heartsNum <= 0) {
+      return res.status(400).json({ success: false, message: "ژمارەی دڵ هەڵەیە" });
+    }
+    if (!db) {
+      return res.status(500).json({ success: false, message: "Firebase ئامادە نییە" });
+    }
+
+    const buyerKey = await findUserKeyByPhoneOrId(db, { phone: buyerPhone, userId: buyerUserId });
+    if (!buyerKey) {
+      return res.status(404).json({ success: false, message: "هەژماری بەکارهێنەر نەدۆزرایەوە" });
+    }
+
+    const currentBalSnap = await db.ref(`users/${buyerKey}/walletBalance`).once("value");
+    const currentBal = Number(currentBalSnap.val() || 0);
+
+    if (currentBal < MIN_REDEEM_IQD) {
+      return res.status(400).json({
+        success: false,
+        message: `باڵانسەکەت بگەیەنە ${MIN_REDEEM_IQD} دینار بۆ ئەوەی بتوانیت بیگۆڕیتەوە بە دڵی سوور.`
+      });
+    }
+
+    const heartPrice = await getHeartPriceFromDb();
+    const totalPrice = heartsNum * heartPrice;
+
+    const balanceRef = db.ref(`users/${buyerKey}/walletBalance`);
+    const txResult = await balanceRef.transaction((current) => {
+      const bal = Number(current) || 0;
+      if (bal < totalPrice) return;
+      return bal - totalPrice;
+    });
+
+    if (!txResult.committed) {
+      return res.status(400).json({ success: false, message: "باڵانسی پێویستت نییە بۆ ئەم کڕینە" });
+    }
+
+    // زیادکردن بۆ referralHearts (تەنیا بۆ یاریکردن و ناتوانرێت بنێردرێت بۆ کەسی تر)
+    const refHeartsRef = db.ref(`users/${buyerKey}/referralHearts`);
+    await refHeartsRef.transaction((current) => (Number(current) || 0) + heartsNum);
+
+    res.json({
+      success: true,
+      heartsAdded: heartsNum,
+      spentAmount: totalPrice,
+      heartPriceUsed: heartPrice,
+      newBalance: txResult.snapshot.val()
+    });
+  } catch (err) {
+    console.error("buy-hearts-with-balance error:", err);
+    res.status(500).json({ success: false, message: "هەڵەی سێرڤەر لە کڕینی دڵ بە باڵانس" });
+  }
+});
+
+// 9) Transfer Purchased Hearts Only (Locks referralHearts)
+app.post("/api/transfer-hearts", async (req, res) => {
+  try {
+    const { senderPhone, senderUserId, receiverPhone, receiverUserId, amount } = req.body || {};
+    const transferNum = Number(amount || 0);
+
+    if (transferNum <= 0) {
+      return res.status(400).json({ success: false, message: "ژمارەی دڵ هەڵەیە" });
+    }
+    if (!db) {
+      return res.status(500).json({ success: false, message: "Firebase ئامادە نییە" });
+    }
+
+    const senderKey = await findUserKeyByPhoneOrId(db, { phone: senderPhone, userId: senderUserId });
+    const receiverKey = await findUserKeyByPhoneOrId(db, { phone: receiverPhone, userId: receiverUserId });
+
+    if (!senderKey) return res.status(404).json({ success: false, message: "هەژماری نێرەر نەدۆزرایەوە" });
+    if (!receiverKey) return res.status(404).json({ success: false, message: "هەژماری وەرگر نەدۆزرایەوە" });
+    if (senderKey === receiverKey) return res.status(400).json({ success: false, message: "ناتوانیت دڵ بۆ خۆت بنێریت" });
+
+    const senderSnap = await db.ref(`users/${senderKey}`).once("value");
+    const senderData = senderSnap.val() || {};
+    const purchasedHearts = Number(senderData.hearts || 0);
+
+    if (transferNum > purchasedHearts) {
+      return res.status(400).json({
+        success: false,
+        message: `لە ${purchasedHearts} دڵ زیاتر ناتوانیت بنێریت؛ چونکە ئەوانی تر لە ڕێگەی بانگەشە و بانگهێشتەوە بەدەست هێنراون و تەنیا خۆت دەتوانیت یارییان پێ بکەیت.`
+      });
+    }
+
+    const txResult = await db.ref(`users/${senderKey}/hearts`).transaction((curr) => {
+      const val = Number(curr) || 0;
+      if (val < transferNum) return;
+      return val - transferNum;
+    });
+
+    if (!txResult.committed) {
+      return res.status(400).json({ success: false, message: "دڵی کڕدراوی پێویستت نییە" });
+    }
+
+    await db.ref(`users/${receiverKey}/hearts`).transaction((curr) => Math.min((Number(curr) || 0) + transferNum, MAX_HEARTS));
+
+    res.json({
+      success: true,
+      transferred: transferNum,
+      remainingPurchasedHearts: txResult.snapshot.val()
+    });
+  } catch (err) {
+    console.error("transfer-hearts error:", err);
+    res.status(500).json({ success: false, message: "هەڵەی سێرڤەر لە ناردنی دڵ" });
   }
 });
 
