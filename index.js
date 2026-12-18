@@ -13,8 +13,7 @@ app.use(express.urlencoded({ extended: true }));
 const PORT = process.env.PORT || 10000;
 const SMS_WEBHOOK_SECRET = (process.env.SMS_WEBHOOK_SECRET || "").trim();
 const BULKSMSIRAQ_API_KEY = (process.env.BULKSMSIRAQ_API_KEY || "").trim();
-const BULKSMSIRAQ_SENDER_ID = (process.env.BULKSMSIRAQ_SENDER_ID || "Verify").trim();
-const VERIFYWAY_API_KEY = (process.env.VERIFYWAY_API_KEY || "").trim();
+const BULKSMSIRAQ_SENDER_ID = (process.env.BULKSMSIRAQ_SENDER_ID || "XALLAT").trim();
 const FIREBASE_DB_URL = (process.env.FIREBASE_DB_URL || "").trim();
 const MAX_HEARTS = Number(process.env.MAX_HEARTS || 100);
 
@@ -96,58 +95,34 @@ function isAuthorizedSecret(req) {
   return incomingSecret === expectedSecret;
 }
 
-// ناردن لە ڕێگەی VerifyWay (بۆ WhatsApp یان SMS)
-async function sendViaVerifyWay(e164Phone, code, channel) {
-  if (!VERIFYWAY_API_KEY) {
-    console.log("[VerifyWay] SKIP: VERIFYWAY_API_KEY not configured");
-    return { ok: false, error: "VERIFYWAY_API_KEY not configured" };
-  }
-  try {
-    console.log(`[VerifyWay] Sending ${channel} to ${e164Phone}...`);
-    const res = await fetch("https://api.verifyway.com/api/v1/", {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        Authorization: `Bearer ${VERIFYWAY_API_KEY}`
-      },
-      body: JSON.stringify({
-        recipient: e164Phone,
-        type: "otp",
-        code: code,
-        channel: channel
-      })
-    });
-    const data = await res.json().catch(() => ({}));
-    console.log(`[VerifyWay] Status: ${res.status} | Response:`, JSON.stringify(data));
-    return { ok: res.ok && data.status !== "error" && data.success !== false, data };
-  } catch (err) {
-    console.error("[VerifyWay] Error:", err.message);
-    return { ok: false, error: err.message };
-  }
-}
-
-// ناردن لە ڕێگەی BulkSMSIraq
-async function sendViaBulkSMSIraq(normPhone, code) {
+// ناردنی کۆد لە ڕێگەی BulkSMSIraq (SMS یان WhatsApp)
+async function sendViaBulkSMSIraq(normPhone, code, type = "plain") {
   if (!BULKSMSIRAQ_API_KEY) {
     console.log("[BulkSMSIraq] SKIP: BULKSMSIRAQ_API_KEY not configured");
     return { ok: false, error: "BULKSMSIRAQ_API_KEY not configured" };
   }
   try {
     const recipient = toIraq964(normPhone);
-    console.log(`[BulkSMSIraq] Sending SMS to ${recipient} (Sender: ${BULKSMSIRAQ_SENDER_ID})...`);
-    const res = await fetch("https://api.bulksmsiraq.com/api/v1/sms/send", {
+    const isWhatsApp = type === "whatsapp";
+    const endpoint = "https://api.bulksmsiraq.com/api/v1/sms/send";
+
+    console.log(`[BulkSMSIraq] Sending ${isWhatsApp ? "WhatsApp" : "SMS"} to ${recipient} (Sender: ${BULKSMSIRAQ_SENDER_ID})...`);
+
+    const payload = {
+      recipient: recipient,
+      sender_id: BULKSMSIRAQ_SENDER_ID,
+      type: isWhatsApp ? "whatsapp" : "plain",
+      message: `کۆدی دڵنیایی تۆ بریتییە لە: ${code}`
+    };
+
+    const res = await fetch(endpoint, {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
         Accept: "application/json",
         Authorization: `Bearer ${BULKSMSIRAQ_API_KEY}`
       },
-      body: JSON.stringify({
-        recipient: recipient,
-        sender_id: BULKSMSIRAQ_SENDER_ID,
-        type: "plain",
-        message: `کۆدی دڵنیایی تۆ بریتییە لە: ${code}`
-      })
+      body: JSON.stringify(payload)
     });
     const data = await res.json().catch(() => ({}));
     console.log(`[BulkSMSIraq] Status: ${res.status} | Response:`, JSON.stringify(data));
@@ -312,7 +287,7 @@ app.get("/", (req, res) => {
   });
 });
 
-// 1) Send OTP (BulkSMSIraq + VerifyWay fallback)
+// 1) Send OTP (تەنیا BulkSMSIraq - WhatsApp یەکەم، SMS جێگرەوە)
 app.post("/api/send-otp", async (req, res) => {
   try {
     const { phone, e164Phone, purpose = "register", channel = "sms" } = req.body || {};
@@ -338,21 +313,14 @@ app.post("/api/send-otp", async (req, res) => {
       });
     }
 
-    let usedChannel = channel;
-    let sendResult = { ok: false, error: "No SMS provider configured" };
+    let usedChannel = channel === "whatsapp" ? "whatsapp" : "sms";
+    let sendResult = await sendViaBulkSMSIraq(norm, code, usedChannel);
 
-    if (channel === "whatsapp" && VERIFYWAY_API_KEY) {
-      sendResult = await sendViaVerifyWay(finalE164, code, "whatsapp");
-      if (!sendResult.ok && BULKSMSIRAQ_API_KEY) {
-        usedChannel = "sms_bulksmsiraq";
-        sendResult = await sendViaBulkSMSIraq(norm, code);
-      }
-    } else if (BULKSMSIRAQ_API_KEY) {
-      usedChannel = "sms_bulksmsiraq";
-      sendResult = await sendViaBulkSMSIraq(norm, code);
-    } else if (VERIFYWAY_API_KEY) {
-      usedChannel = "sms_verifyway";
-      sendResult = await sendViaVerifyWay(finalE164, code, "sms");
+    // ئەگەر بە واتساب نەڕۆیشت، خۆکارانە بە SMS دەینێرێت
+    if (!sendResult.ok && usedChannel === "whatsapp") {
+      console.log("[OTP] WhatsApp failed, falling back to SMS via BulkSMSIraq...");
+      usedChannel = "sms";
+      sendResult = await sendViaBulkSMSIraq(norm, code, "plain");
     }
 
     if (!sendResult.ok) {
