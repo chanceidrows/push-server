@@ -10,8 +10,10 @@ app.use(express.urlencoded({ extended: true }));
 // ========================
 // Environment Variables
 // ========================
-const PORT = process.env.PORT || 3000;
+const PORT = process.env.PORT || 10000;
 const SMS_WEBHOOK_SECRET = (process.env.SMS_WEBHOOK_SECRET || "").trim();
+const BULKSMSIRAQ_API_KEY = (process.env.BULKSMSIRAQ_API_KEY || "").trim();
+const BULKSMSIRAQ_SENDER_ID = (process.env.BULKSMSIRAQ_SENDER_ID || "Verify").trim();
 const VERIFYWAY_API_KEY = (process.env.VERIFYWAY_API_KEY || "").trim();
 const FIREBASE_DB_URL = (process.env.FIREBASE_DB_URL || "").trim();
 const MAX_HEARTS = Number(process.env.MAX_HEARTS || 100);
@@ -62,17 +64,20 @@ function toE164Iraq(phone) {
   return norm ? `+964${norm}` : "";
 }
 
+function toIraq964(phone) {
+  const norm = normalizeIraqPhone(phone);
+  return norm ? `964${norm}` : "";
+}
+
 function generateOtpCode() {
   return String(Math.floor(100000 + Math.random() * 900000));
 }
 
 function extractAmountFromSms(text) {
   const t = String(text || "");
-  // Extract all candidate numbers (with optional commas/dots as thousand separators)
   const matches = t.match(/\d{1,3}(?:[.,]\d{3})+|\d{3,6}/g) || [];
   for (const m of matches) {
     const num = Number(m.replace(/[.,]/g, ""));
-    // Ignore obvious phone prefixes or tiny numbers
     if (num >= 250 && num <= 250000) {
       return num;
     }
@@ -91,6 +96,7 @@ function isAuthorizedSecret(req) {
   return incomingSecret === expectedSecret;
 }
 
+// ناردن لە ڕێگەی VerifyWay (بۆ WhatsApp یان SMS)
 async function sendViaVerifyWay(e164Phone, code, channel) {
   if (!VERIFYWAY_API_KEY) {
     return { ok: false, error: "VERIFYWAY_API_KEY not configured" };
@@ -107,6 +113,34 @@ async function sendViaVerifyWay(e164Phone, code, channel) {
         type: "otp",
         code: code,
         channel: channel
+      })
+    });
+    const data = await res.json().catch(() => ({}));
+    return { ok: res.ok && data.status !== "error" && data.success !== false, data };
+  } catch (err) {
+    return { ok: false, error: err.message };
+  }
+}
+
+// ناردن لە ڕێگەی BulkSMSIraq
+async function sendViaBulkSMSIraq(normPhone, code) {
+  if (!BULKSMSIRAQ_API_KEY) {
+    return { ok: false, error: "BULKSMSIRAQ_API_KEY not configured" };
+  }
+  try {
+    const recipient = toIraq964(normPhone);
+    const res = await fetch("https://api.bulksmsiraq.com/api/v1/sms/send", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Accept: "application/json",
+        Authorization: `Bearer ${BULKSMSIRAQ_API_KEY}`
+      },
+      body: JSON.stringify({
+        recipient: recipient,
+        sender_id: BULKSMSIRAQ_SENDER_ID,
+        type: "plain",
+        message: `کۆدی دڵنیایی تۆ بریتییە لە: ${code}`
       })
     });
     const data = await res.json().catch(() => ({}));
@@ -270,10 +304,10 @@ app.get("/", (req, res) => {
   });
 });
 
-// 1) Send OTP (WhatsApp first, SMS fallback)
+// 1) Send OTP (BulkSMSIraq + VerifyWay fallback)
 app.post("/api/send-otp", async (req, res) => {
   try {
-    const { phone, e164Phone, purpose = "register", channel = "whatsapp" } = req.body || {};
+    const { phone, e164Phone, purpose = "register", channel = "sms" } = req.body || {};
     const norm = normalizeIraqPhone(phone || e164Phone);
     if (!norm || norm.length < 10) {
       return res.status(400).json({ success: false, message: "ژمارەی مۆبایل هەڵەیە" });
@@ -294,11 +328,21 @@ app.post("/api/send-otp", async (req, res) => {
       });
     }
 
-    let usedChannel = channel === "sms" ? "sms" : "whatsapp";
-    let sendResult = await sendViaVerifyWay(finalE164, code, usedChannel);
+    let usedChannel = channel;
+    let sendResult = { ok: false, error: "No SMS provider configured" };
 
-    if (!sendResult.ok && usedChannel === "whatsapp") {
-      usedChannel = "sms";
+    // ئەگەر VerifyWay کلیلەکەی دانراوە و کەناڵ وەتسئەپە
+    if (channel === "whatsapp" && VERIFYWAY_API_KEY) {
+      sendResult = await sendViaVerifyWay(finalE164, code, "whatsapp");
+      if (!sendResult.ok && BULKSMSIRAQ_API_KEY) {
+        usedChannel = "sms_bulksmsiraq";
+        sendResult = await sendViaBulkSMSIraq(norm, code);
+      }
+    } else if (BULKSMSIRAQ_API_KEY) {
+      usedChannel = "sms_bulksmsiraq";
+      sendResult = await sendViaBulkSMSIraq(norm, code);
+    } else if (VERIFYWAY_API_KEY) {
+      usedChannel = "sms_verifyway";
       sendResult = await sendViaVerifyWay(finalE164, code, "sms");
     }
 
@@ -569,6 +613,6 @@ app.post("/api/sms-webhook", async (req, res) => {
   }
 });
 
-app.listen(PORT, () => {
+app.listen(PORT, "0.0.0.0", () => {
   console.log(`push-server running on port ${PORT}`);
 });
