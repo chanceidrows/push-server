@@ -13,7 +13,7 @@ app.use(express.urlencoded({ extended: true }));
 const PORT = process.env.PORT || 10000;
 const SMS_WEBHOOK_SECRET = (process.env.SMS_WEBHOOK_SECRET || "").trim();
 const BULKSMSIRAQ_API_KEY = (process.env.BULKSMSIRAQ_API_KEY || "").trim();
-const BULKSMSIRAQ_SENDER_ID = (process.env.BULKSMSIRAQ_SENDER_ID || "XALLAT").trim();
+const BULKSMSIRAQ_SENDER_ID = (process.env.BULKSMSIRAQ_SENDER_ID || "xallat").trim();
 const FIREBASE_DB_URL = (process.env.FIREBASE_DB_URL || "").trim();
 const MAX_HEARTS = Number(process.env.MAX_HEARTS || 100);
 
@@ -95,24 +95,26 @@ function isAuthorizedSecret(req) {
   return incomingSecret === expectedSecret;
 }
 
-// ناردنی کۆد لە ڕێگەی BulkSMSIraq (SMS یان WhatsApp)
-async function sendViaBulkSMSIraq(normPhone, code, type = "plain") {
+// ناردنی کۆد لە ڕێگەی BulkSMSIraq (v5 OTP API - WhatsApp + SMS fallback)
+async function sendViaBulkSMSIraq(normPhone, code, type = "whatsapp") {
   if (!BULKSMSIRAQ_API_KEY) {
     console.log("[BulkSMSIraq] SKIP: BULKSMSIRAQ_API_KEY not configured");
     return { ok: false, error: "BULKSMSIRAQ_API_KEY not configured" };
   }
   try {
     const recipient = toIraq964(normPhone);
-    const isWhatsApp = type === "whatsapp";
-    const endpoint = "https://api.bulksmsiraq.com/api/v1/sms/send";
+    const endpoint = "https://api.bulksmsiraq.com/api/v5/otp/send";
+    const channel = type === "plain" || type === "sms" ? "sms" : "whatsapp";
 
-    console.log(`[BulkSMSIraq] Sending ${isWhatsApp ? "WhatsApp" : "SMS"} to ${recipient} (Sender: ${BULKSMSIRAQ_SENDER_ID})...`);
+    console.log(`[BulkSMSIraq] Sending ${channel} OTP to ${recipient} (Sender: ${BULKSMSIRAQ_SENDER_ID.toLowerCase()})...`);
 
     const payload = {
       recipient: recipient,
-      sender_id: BULKSMSIRAQ_SENDER_ID,
-      type: isWhatsApp ? "whatsapp" : "plain",
-      message: `کۆدی دڵنیایی تۆ بریتییە لە: ${code}`
+      sender_id: BULKSMSIRAQ_SENDER_ID.toLowerCase(),
+      channel: channel,
+      fallback: "sms",
+      message: `کۆدی دڵنیایی تۆ بریتییە لە: ${code}`,
+      lang: "en"
     };
 
     const res = await fetch(endpoint, {
@@ -287,10 +289,10 @@ app.get("/", (req, res) => {
   });
 });
 
-// 1) Send OTP (تەنیا BulkSMSIraq - WhatsApp یەکەم، SMS جێگرەوە)
+// 1) Send OTP (تەنیا BulkSMSIraq v5 - WhatsApp یەکەم، SMS جێگرەوە)
 app.post("/api/send-otp", async (req, res) => {
   try {
-    const { phone, e164Phone, purpose = "register", channel = "sms" } = req.body || {};
+    const { phone, e164Phone, purpose = "register", channel = "whatsapp" } = req.body || {};
     const norm = normalizeIraqPhone(phone || e164Phone);
     if (!norm || norm.length < 10) {
       return res.status(400).json({ success: false, message: "ژمارەی مۆبایل هەڵەیە" });
@@ -313,14 +315,13 @@ app.post("/api/send-otp", async (req, res) => {
       });
     }
 
-    let usedChannel = channel === "whatsapp" ? "whatsapp" : "sms";
+    let usedChannel = channel === "sms" ? "sms" : "whatsapp";
     let sendResult = await sendViaBulkSMSIraq(norm, code, usedChannel);
 
-    // ئەگەر بە واتساب نەڕۆیشت، خۆکارانە بە SMS دەینێرێت
     if (!sendResult.ok && usedChannel === "whatsapp") {
       console.log("[OTP] WhatsApp failed, falling back to SMS via BulkSMSIraq...");
       usedChannel = "sms";
-      sendResult = await sendViaBulkSMSIraq(norm, code, "plain");
+      sendResult = await sendViaBulkSMSIraq(norm, code, "sms");
     }
 
     if (!sendResult.ok) {
